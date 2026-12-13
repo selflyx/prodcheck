@@ -1,21 +1,25 @@
 """Scan source text without importing the application or following links."""
 
 import ast
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 from .analysis import Analysis
 from .config import DEFAULT_MAX_FILE_BYTES, SKIP_DIRS, Config, load_config, suppression_map
 from .dependencies import is_manifest, read_manifest
-from .js_scan import analyze_javascript
+from .js_scan import SDKRef, analyze_javascript, exported_clients
 from .models import Report, make_finding, safe_text, score_report
 from .python_cli import Arguments, CommandSummaries, Fuel, Resolve, Value
 from .python_scan import analyze_python
+from .report_evidence import SourcePreview
 from .rules import WEIGHTS
 
-JS_EXT = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs")
+JS_EXT = set(JS_SUFFIXES)
 SOURCE_EXT = {".py", *JS_EXT}
 MAX_BYTES = DEFAULT_MAX_FILE_BYTES
 EVAL_CONFIGS = {"promptfooconfig.yaml", "promptfooconfig.yml", "promptfooconfig.json", "deepeval.toml"}
@@ -193,10 +197,88 @@ def imported_builders(root: Path, prefix: tuple[str, ...], config: Config, scope
     return resolve
 
 
+def javascript_clients(root: Path, config: Config, scope: ScanScope):
+    """Follow one local import to a directly exported SDK client, without executing JS."""
+
+    @cache
+    def named_alias() -> str | None:
+        for filename in ("tsconfig.json", "jsconfig.json"):
+            path = root / filename
+            try:
+                if (
+                    path.is_symlink()
+                    or not path.is_file()
+                    or path.stat().st_size > config.max_file_bytes
+                ):
+                    continue
+                with path.open("rb") as handle:
+                    raw = handle.read(config.max_file_bytes + 1)
+                if len(raw) > config.max_file_bytes:
+                    continue
+                options = json.loads(raw.decode("utf-8-sig"))["compilerOptions"]
+                if options.get("baseUrl", ".") not in {".", "./"}:
+                    continue
+                paths = options["paths"]["@/*"]
+                if isinstance(paths, list) and len(paths) == 1 and isinstance(paths[0], str):
+                    value = paths[0]
+                    if value.startswith("./") and value.endswith("*") and value.count("*") == 1:
+                        return value[:-1]
+            except (KeyError, TypeError, AttributeError, OSError, ValueError, RecursionError):
+                continue
+        return None
+
+    @cache
+    def load(base: Path) -> dict[str, SDKRef]:
+        if base == root or not base.is_relative_to(root):
+            return {}
+        if base.suffix in JS_EXT:
+            paths = (base,)
+        else:
+            paths = tuple(
+                path
+                for ext in JS_SUFFIXES
+                for path in (base.with_name(base.name + ext), base / ("index" + ext))
+            )
+        for path in paths:
+            relative = path.relative_to(root)
+            if (
+                not scope.accepts(path)
+                or config.ignores(relative.as_posix())
+                or SKIP_DIRS.intersection(relative.parts)
+            ):
+                continue
+            try:
+                if (
+                    path.resolve() != path
+                    or not path.is_file()
+                    or path.stat().st_size > config.max_file_bytes
+                ):
+                    continue
+                with path.open("rb") as handle:
+                    raw = handle.read(config.max_file_bytes + 1)
+                if len(raw) <= config.max_file_bytes:
+                    return exported_clients(raw.decode("utf-8-sig"))
+            except (OSError, ValueError, RecursionError):
+                continue
+        return {}
+
+    def resolve(importer: Path, module: str, member: str) -> SDKRef | None:
+        if module.startswith(("./", "../")):
+            base = importer.parent / module
+        elif module.startswith("@/") and (alias := named_alias()) is not None:
+            base = root / (alias + module[2:])
+        else:
+            return None
+        return load(Path(os.path.abspath(base))).get(member)
+
+    return resolve
+
+
 def scan_path(
     path: Path | str,
     *,
     collect_patches: bool = False,
+    collect_previews: bool = True,
     include_tests: bool = False,
     include_examples: bool = False,
     progress: Callable[[int, int], None] | None = None,
@@ -213,6 +295,10 @@ def scan_path(
     config = load_config(root)
     findings, warnings, sources = [], [], []
     first_model = None
+    first_model_preview = None
+    previews = {}
+    stages = set()
+    passed, hit_rules, considered = set(), set(), set()
     has_eval = False
     scanned = model_calls = 0
     candidates = []
@@ -228,6 +314,7 @@ def scan_path(
             candidates.append(file)
     prefix = package_prefix(root)
     imported_builder = imported_builders(root, prefix, config, scope)
+    imported_js_client = javascript_clients(root, config, scope)
     total = len(candidates)
     if progress:
         progress(0, total)
@@ -258,7 +345,11 @@ def scan_path(
                     check_secrets=check_secrets,
                 )
                 if language == "python"
-                else analyze_javascript(source, check_secrets=check_secrets)
+                else analyze_javascript(
+                    source,
+                    check_secrets=check_secrets,
+                    resolve_client=lambda module, member: imported_js_client(file, module, member),
+                )
             )
         except (SyntaxError, UnicodeError, OSError, RecursionError, ValueError) as exc:
             reason = {
@@ -273,22 +364,41 @@ def scan_path(
         warnings.extend(f"{label}: {limit}." for limit in sorted(analysis.limits))
         scanned += 1
         model_calls += len(analysis.model_lines)
+        passed.update(analysis.passed)
+        considered.update(analysis.considered)
+        stages.update(analysis.breakpoint_stages)
+        preview = (
+            SourcePreview(source)
+            if collect_previews and (analysis.hits or analysis.model_lines)
+            else None
+        )
+        if check_secrets:
+            passed.add("PC008")
         if first_model is None and analysis.model_lines:
             first_model = label, min(analysis.model_lines), language
+            if preview is not None:
+                first_model_preview = preview.for_finding(first_model[1], [])
         ignored = suppression_map(analysis.comments)
         for rule_id, line in sorted(analysis.hits):
+            hit_rules.add(rule_id)
             if rule_id in config.disable or rule_id in ignored.get(line, set()):
                 analysis.patches.pop((rule_id, line), None)
             else:
-                findings.append(
-                    make_finding(
-                        rule_id, label, line, language, transport=analysis.transports.get(line, "sdk")
-                    )
+                finding = make_finding(
+                    rule_id, label, line, language, transport=analysis.transports.get(line, "sdk")
                 )
+                findings.append(finding)
+                if preview is not None:
+                    previews[finding.id] = preview.for_finding(
+                        line, analysis.patches.get((rule_id, line), [])
+                    )
         if collect_patches and analysis.patches:
             sources.append(Source(file, source, raw, language, analysis, label))
     if first_model and target.is_dir() and not has_eval and "PC011" not in config.disable:
-        findings.append(make_finding("PC011", *first_model))
+        finding = make_finding("PC011", *first_model)
+        findings.append(finding)
+        if first_model_preview is not None:
+            previews[finding.id] = first_model_preview
     if not scanned:
         warnings.append("No supported source files were analyzed.")
     ai_dependencies = []
@@ -310,4 +420,19 @@ def scan_path(
     report = score_report(
         findings, scanned, warnings, model_calls=model_calls, ai_dependencies=ai_dependencies
     )
+    report.project_name = safe_text(target.name or "Local scan")
+    report.breakpoint_stages = stages
+    report.previews = {item.id: previews[item.id] for item in report.findings if item.id in previews}
+    if model_calls:
+        if target.is_dir() and has_eval:
+            passed.add("PC011")
+        disabled = set(config.disable)
+        report.passed_checks = sorted(passed - hit_rules - disabled)
+        # Only checks with a recognizable prerequisite belong in this group.
+        conditional_checks = {"PC004", "PC005", "PC009", "PC010", "PC013", "PC015"}
+        stage_checks = {"tools": "PC005", "agent-loop": "PC009", "retrieval": "PC015"}
+        considered.update(rule for stage, rule in stage_checks.items() if stage in stages)
+        report.not_applicable_checks = sorted(
+            conditional_checks - considered - hit_rules - passed - disabled
+        )
     return Scan(root, report, sources)

@@ -41,7 +41,8 @@ def create_server(root: Path) -> FastMCP:
             return {"error": "Scan path must resolve inside the MCP root."}
         try:
             last = scan_path(
-                target, include_tests=include_tests, include_examples=include_examples
+                target, collect_previews=False,
+                include_tests=include_tests, include_examples=include_examples
             ).report
         except (ValueError, OSError):
             return {"error": "Could not scan path. Check the path and project configuration."}

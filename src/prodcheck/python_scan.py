@@ -56,6 +56,10 @@ VALIDATE = re.compile(
     r"(?:^|\.)(?:model_validate(?:_json)?|parse_obj|safe_parse|validate_tool_args|"
     r"validate_arguments|validate_args|validate_response|validate)(?:$|\.)"
 )
+RETRIEVAL_METHODS = {
+    "retrieve", "similarity_search", "as_retriever", "vector_search", "get_relevant_documents",
+}
+TOOL_OPTIONS = {"tools", "toolsets", "tool_choice", "functions"}
 TOOL_CALLS = {"dispatch_tool", "call_tool", "execute_tool", "run_tool", "invoke_tool"}
 PRIVILEGED_OPTIONS = {
     "system",
@@ -749,10 +753,7 @@ class PythonScanner(ast.NodeVisitor):
                 return frozenset()
             if node in self.model_nodes:
                 return frozenset({"model"})
-            if re.search(
-                r"(?:^|\.)(?:retrieve|similarity_search|as_retriever|vector_search|get_relevant_documents)$",
-                key,
-            ):
+            if tail(key) in RETRIEVAL_METHODS:
                 return frozenset({"retrieval"})
             if isinstance(node.func, ast.Attribute):
                 receiver = self.provenance(node.func.value)
@@ -922,6 +923,8 @@ class PythonScanner(ast.NodeVisitor):
         self.update_options(node)
         self.check_instruction_template(node, key)
         self.register_graph_node(node)
+        if tail(key) in RETRIEVAL_METHODS:
+            self.result.breakpoint_stages.add("retrieval")
         origin, constructor = self.model_call(node)
         delegated = self.framework_call(node, key)
         provider, bounded = self.cli_call(node, key)
@@ -929,6 +932,16 @@ class PythonScanner(ast.NodeVisitor):
             self.model_nodes.add(node)
             self.result.model_lines.append(node.lineno)
             self.scope_calls.setdefault(self.ctx.node, []).append(node)
+            model_constructor = constructor
+            if delegated:
+                self.result.breakpoint_stages.add("agent-loop")
+                if isinstance(node.func, ast.Attribute):
+                    _, model_constructor = self.instance(node.func.value)
+            if not provider and (
+                TOOL_OPTIONS & call_options(node).keys()
+                or model_constructor and TOOL_OPTIONS & call_options(model_constructor).keys()
+            ):
+                self.result.breakpoint_stages.add("tools")
             if provider:
                 self.result.transports[node.lineno] = "cli"
                 if not (bounded or self.enclosing_timeout(node) or self.waits_with_timeout(node)):
@@ -956,10 +969,11 @@ class PythonScanner(ast.NodeVisitor):
         if not (checks_json or checks_sink or checks_tool):
             return
         provenance = [self.provenance(arg) for arg in node.args]
-        if checks_json and provenance:
+        if checks_json and provenance and "model" in provenance[0]:
+            self.result.considered.add("PC004")
             parent = self.parents.get(node)
             validated = isinstance(parent, ast.Call) and VALIDATE.search(name(parent.func))
-            if "model" in provenance[0] and not (self.handled(node) or validated):
+            if not (self.handled(node) or validated):
                 self.result.add("PC004", node.lineno)
         if checks_sink:
             sink_input = provenance[0] if provenance else frozenset()
@@ -977,6 +991,7 @@ class PythonScanner(ast.NodeVisitor):
                 "tool" in flag
                 for flag in (*provenance, *(self.provenance(kw.value) for kw in node.keywords))
             ):
+                self.result.breakpoint_stages.add("tools")
                 self.result.add("PC005", node.lineno)
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
@@ -1071,6 +1086,7 @@ class PythonScanner(ast.NodeVisitor):
             node.lineno,
             not (opaque or configured(options, TIMEOUT) or self.enclosing_timeout(node)),
             self.insertion(node, "timeout=30.0") if direct and not TIMEOUT & options.keys() else None,
+            verified=not opaque,
         )
         self.result.option(
             "PC002",
@@ -1079,6 +1095,7 @@ class PythonScanner(ast.NodeVisitor):
             self.insertion(constructor, "max_retries=2")
             if direct and not RETRY & options.keys()
             else None,
+            verified=not opaque,
         )
         self.result.option(
             "PC003",
@@ -1089,6 +1106,7 @@ class PythonScanner(ast.NodeVisitor):
             and not TOKENS & options.keys()
             and (origin.startswith("openai.") or "max_tokens" not in local)
             else None,
+            verified=not opaque,
         )
         self.check_instruction_args(node, local)
         if node.args:
@@ -1125,8 +1143,8 @@ class PythonScanner(ast.NodeVisitor):
         streaming = tail(key) in STREAM_METHODS or (
             isinstance(local.get("stream"), ast.Constant) and local["stream"].value is True
         )
-        if streaming and not self.handled(node, stream=True):
-            self.result.add("PC010", node.lineno)
+        if streaming:
+            self.result.option("PC010", node.lineno, not self.handled(node, stream=True))
 
     def finish(self) -> Analysis:
         for scope, model_calls in self.scope_calls.items():
@@ -1137,15 +1155,20 @@ class PythonScanner(ast.NodeVisitor):
                 continue
             model_calls = direct_calls
             calls = [name(node.func) for node in walk_local(scope) if isinstance(node, ast.Call)]
-            if not any(LOG.search(call) for call in calls):
-                self.result.add("PC012", model_calls[0].lineno)
+            self.result.option(
+                "PC012", model_calls[0].lineno, not any(LOG.search(call) for call in calls)
+            )
             decorators = getattr(scope, "decorator_list", ())
             decorator_names = [
                 name(item.func if isinstance(item, ast.Call) else item) for item in decorators
             ]
             route = any("." in key and tail(key) in HTTP for key in decorator_names)
-            if route and not any(BUDGET.search(key) for key in (*calls, *decorator_names)):
-                self.result.add("PC013", model_calls[0].lineno)
+            if route:
+                self.result.option(
+                    "PC013",
+                    model_calls[0].lineno,
+                    not any(BUDGET.search(key) for key in (*calls, *decorator_names)),
+                )
             for call in model_calls:
                 for parent in self.parents_of(call):
                     if isinstance(parent, ast.While):
@@ -1174,6 +1197,12 @@ class PythonScanner(ast.NodeVisitor):
                         )
                     else:
                         continue
+                    if (
+                        isinstance(parent, ast.While)
+                        or not bounded
+                        or isinstance(parent, ast.For) and LOOP_BUDGET.search(ast.unparse(parent.iter))
+                    ):
+                        self.result.breakpoint_stages.add("agent-loop")
                     if not bounded:
                         self.result.add("PC009", parent.lineno)
         return self.result

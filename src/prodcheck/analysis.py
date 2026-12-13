@@ -53,9 +53,12 @@ LOOP_BUDGET = re.compile(
 
 @dataclass
 class Analysis:
+    breakpoint_stages: set[str] = field(default_factory=set)
     limits: set[str] = field(default_factory=set)
     transports: dict[int, str] = field(default_factory=dict)
     hits: set[tuple[str, int]] = field(default_factory=set)
+    considered: set[str] = field(default_factory=set)
+    passed: set[str] = field(default_factory=set)
     comments: list[tuple[int, str]] = field(default_factory=list)
     model_lines: list[int] = field(default_factory=list)
     patches: dict[tuple[str, int], list[tuple[int, str]]] = field(default_factory=dict)
@@ -63,8 +66,19 @@ class Analysis:
     def add(self, rule: str, line: int) -> None:
         self.hits.add((rule, line))
 
-    def option(self, rule: str, line: int, missing: bool, patch: tuple[int, str] | None = None) -> None:
+    def option(
+        self,
+        rule: str,
+        line: int,
+        missing: bool,
+        patch: tuple[int, str] | None = None,
+        *,
+        verified: bool = True,
+    ) -> None:
+        self.considered.add(rule)
         if missing:
             self.add(rule, line)
             if patch is not None:
                 self.patches.setdefault((rule, line), []).append(patch)
+        elif verified:
+            self.passed.add(rule)

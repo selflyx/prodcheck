@@ -3,7 +3,6 @@
 import json
 import sys
 from enum import Enum
-from html import escape
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +15,7 @@ from .explain import ProviderError, explain
 from .fixes import FIXABLE, init_evals, make_edits
 from .render import render_html, render_text, report_data, sarif
 from .scanner import scan_path
+from .share import BADGE_MARKDOWN, BADGE_NAME, CARD_OUTPUTS, write_badge, write_cards
 
 app = typer.Typer(
     add_completion=False,
@@ -71,12 +71,17 @@ def scan(
     include_examples: bool = typer.Option(
         False, "--include-examples", help="Include examples and docs."
     ),
+    badge: bool = typer.Option(False, "--badge", help="Write prodcheck-badge.svg for your README."),
+    card: bool = typer.Option(False, "--card", help="Write landscape and square PNG share cards."),
     explain_: bool = typer.Option(False, "--explain", help="Add a prioritized explanation."),
     provider: Provider = typer.Option(Provider.mock, "--provider", help="Explanation provider."),
 ) -> None:
     """Scan Python and TS/JS. This is the default command."""
     if output and format_ is Format.text:
         fail("--output supports html, json, and sarif.")
+    artifacts = ([BADGE_NAME] if badge else []) + ([name for name, _ in CARD_OUTPUTS] if card else [])
+    if output and output.resolve() in {Path(name).resolve() for name in artifacts}:
+        fail("Choose a different report output path from the badge and cards.")
     try:
         last_update = 0.0
 
@@ -89,6 +94,7 @@ def scan(
 
         report = scan_path(
             path,
+            collect_previews=format_ is Format.html,
             include_tests=include_tests,
             include_examples=include_examples,
             progress=None if quiet else progress,
@@ -101,13 +107,11 @@ def scan(
                     typer.echo(f"\nPrioritized plan\n{plan}")
             case Format.html:
                 document = render_html(report)
-                if plan:
-                    document = document.replace(
-                        "</main>", f"<h2>Prioritized plan</h2><pre>{escape(plan)}</pre></main>"
-                    )
                 destination = output or Path("prodcheck-report.html")
                 write_output(destination, document)
                 typer.echo("Wrote HTML report.")
+                if plan:
+                    typer.echo(f"\nPrioritized plan\n{plan}")
             case Format.json:
                 data = report_data(report)
                 if plan:
@@ -126,6 +130,13 @@ def scan(
                     write_output(output, document + "\n")
                 else:
                     typer.echo(document)
+        machine_stdout = not output and format_ in {Format.json, Format.sarif}
+        if badge:
+            write_badge(report, Path(BADGE_NAME))
+            typer.echo(BADGE_MARKDOWN, err=machine_stdout)
+        if card:
+            write_cards(report, Path("."))
+            typer.echo("Wrote card.png and card-square.png.", err=machine_stdout)
     except (ValueError, ProviderError) as exc:
         fail(str(exc))
     except OSError:
@@ -152,7 +163,8 @@ def fix(
         fail("Choose PC001, PC002, or PC003.")
     try:
         result = scan_path(
-            path, collect_patches=True, include_tests=include_tests, include_examples=include_examples
+            path, collect_patches=True, collect_previews=False,
+            include_tests=include_tests, include_examples=include_examples
         )
         if not result.report.files_scanned:
             fail("No supported source files were analyzed.")
@@ -192,6 +204,7 @@ def demo(
                 target.mkdir()
             copy_sample(target)
             report = scan_path(target, include_tests=True, include_examples=True).report
+            report.project_name = "Cedar Desk"
             render_text(report)
             write_output(output, render_html(report))
             typer.echo(f"\nDeterministic plan\n{explain(report, 'mock')}")

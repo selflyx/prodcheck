@@ -168,17 +168,51 @@ def test_grade_boundaries(score, letter):
     assert grade(score) == letter
 
 
-def test_weighted_score():
+def test_severity_caps_apply_to_categories_and_overall():
     items = [make_finding(rule, "app.py", 1, "python") for rule in ("PC001", "PC007", "PC011")]
     report = score_report(items, 1, [], model_calls=1)
-    assert report.score == 95.75
-    assert report.categories == {"Reliability": 95, "Security": 90, "Cost": 100, "Quality": 98}
+    assert (report.score, report.grade) == (69, "D")
+    assert report.categories == {"Reliability": 89, "Security": 49, "Cost": 100, "Quality": 98}
+
+
+@pytest.mark.parametrize(
+    ("high_count", "medium_count", "cost"),
+    [(0, 1, 89), (0, 3, 85), (1, 1, 49), (6, 1, 35)],
+)
+def test_category_caps_preserve_lower_penalty_scores(high_count, medium_count, cost):
+    rules = ["PC009"] * high_count + ["PC003"] * medium_count
+    items = [make_finding(rule, "app.py", line, "python") for line, rule in enumerate(rules, 1)]
+    report = score_report(items, 1, [], model_calls=1)
+    assert report.categories["Cost"] == cost
+
+
+@pytest.mark.parametrize(
+    ("rules", "score", "letter"),
+    [
+        (["PC001"], 97, "A"),  # 97.25 rounds down.
+        (["PC001", "PC011"], 97, "A"),  # 96.75 rounds up.
+        (["PC011"] * 3, 99, "A"),  # 98.5 rounds up.
+        (["PC011"] * 21, 90, "A"),  # 89.5 rounds up before grading.
+        (["PC007", "PC004", "PC009"], 62, "D"),  # The overall cap does not raise the score.
+    ],
+)
+def test_overall_score_rounds_before_grading(rules, score, letter):
+    items = [make_finding(rule, "app.py", line, "python") for line, rule in enumerate(rules, 1)]
+    report = score_report(items, 1, [], model_calls=1)
+    assert (report.score, report.grade) == (score, letter)
+    assert type(report.score) is int
+
+
+def test_no_findings_scores_100_for_a_graded_scan():
+    report = score_report([], 1, [], model_calls=1)
+    assert (report.score, report.grade) == (100, "A")
+    assert len(report.categories) == 4 and set(report.categories.values()) == {100}
 
 
 def test_score_cannot_go_negative():
     items = [make_finding("PC007", "app.py", line, "python") for line in range(1, 20)]
     report = score_report(items, 1, [], model_calls=1)
-    assert report.score == 75 and report.categories["Security"] == 0
+    assert report.score == 69 and report.categories["Security"] == 0
 
 
 def test_sarif_code_scanning_contract(project):
@@ -254,7 +288,7 @@ def test_html_offline_escape_card():
     assert "<img src=x>" not in html and "&lt;img src=x&gt;" in html
     assert "<script>" not in html
     assert "default-src 'none'" in html
-    assert "<meter " in html and "97.5<small>" in html
+    assert "<meter " in html and "69<small>" in html
     assert item.owasp in html and "<code>" in html
 
 

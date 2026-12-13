@@ -2,7 +2,8 @@
 
 import bisect
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 from .analysis import (
     BUDGET,
@@ -45,6 +46,17 @@ HTTP = re.compile(
 )
 
 
+RETRIEVAL_METHODS = {"retrieve", "similaritySearch", "vectorSearch", "getRelevantDocuments"}
+ASSISTANT_RUNS = {
+    "beta.threads.runs.create",
+    "beta.threads.runs.createAndPoll",
+    "beta.threads.runs.stream",
+    "beta.threads.runs.submitToolOutputs",
+    "beta.threads.runs.submitToolOutputsStream",
+}
+TOOL_OPTIONS = {"tools", "toolChoice", "tool_choice", "functions"}
+
+
 @dataclass(frozen=True)
 class Token:
     text: str
@@ -70,16 +82,24 @@ class SDKRef:
     package: str
     member: str
     constructor: int | None = None
+    external_options: frozenset[str] | None = None
+    opaque_options: bool = False
 
     def select(self, suffix: str) -> "SDKRef":
         base = "" if self.member in {"*", "default"} else self.member
-        return SDKRef(self.package, ".".join(part for part in (base, suffix) if part), self.constructor)
+        return replace(self, member=".".join(part for part in (base, suffix) if part))
+
+
+ResolveClient = Callable[[str, str], SDKRef | None]
 
 
 class JavascriptScanner:
-    def __init__(self, source: str, *, check_secrets: bool):
+    def __init__(self, source: str, *, check_secrets: bool, resolve_client: ResolveClient | None = None):
         self.source = source
         self.check_secrets = check_secrets
+        self.resolve_client = resolve_client
+        self.local_clients: dict[str, SDKRef] = {}
+        self.telemetry_calls: set[int] = set()
         self.group_parent: list[int | None] = []
         self.tokens, comments = lex(source)
         self.result = Analysis(comments=comments)
@@ -290,6 +310,11 @@ class JavascriptScanner:
             names.append((default, "default"))
         for local, original in names:
             self.imports[local] = package, original
+            if self.resolve_client and not js_family(package) and original != "*":
+                ref = self.resolve_client(package, original)
+                if ref is not None:
+                    self.local_clients[local] = ref
+                    self.sdk_references = True
 
     def header(self, start: int) -> str:
         left = start - 1
@@ -375,12 +400,7 @@ class JavascriptScanner:
                 return {"model"}
             if VALIDATE.search(method) and method != "JSON.parse":
                 return set()
-            if method.rsplit(".", 1)[-1] in {
-                "retrieve",
-                "similaritySearch",
-                "vectorSearch",
-                "getRelevantDocuments",
-            }:
+            if method.rsplit(".", 1)[-1] in RETRIEVAL_METHODS:
                 return {"retrieval"}
         sources = set()
         tool_member = False
@@ -489,10 +509,8 @@ class JavascriptScanner:
                 ref = ref.select(selected)
         else:
             package, imported = self.imports.get(root, ("", ""))
-            if not js_family(package):
-                return None
-            ref = SDKRef(package, imported)
-        return ref.select(suffix) if suffix else ref
+            ref = SDKRef(package, imported) if js_family(package) else self.local_clients.get(root)
+        return ref.select(suffix) if ref and suffix else ref
 
     def sdk_expression(self, start: int, end: int, depth: int) -> SDKRef | None:
         if depth >= 8 or start >= end:
@@ -562,9 +580,9 @@ class JavascriptScanner:
                     return first
         return None
 
-    def model_origin(self, key: str, index: int) -> tuple[str, str, int | None]:
+    def model_origin(self, key: str, index: int) -> SDKRef | None:
         if not self.sdk_references:
-            return "", "", None
+            return None
         start, _ = self.member(index)
         ref = self.sdk_reference(key, index)
         if ref is None and self.at(start - 1) == ".":
@@ -577,14 +595,18 @@ class JavascriptScanner:
                 if instance:
                     ref = instance.select(key)
         if ref is None:
-            return "", "", None
+            return None
         family = js_family(ref.package)
-        if ref.member in METHODS.get(family, ()) and (
+        methods = METHODS.get(family, set())
+        if family == "openai":
+            methods = methods | ASSISTANT_RUNS
+        if ref.member in methods and (
             ref.constructor is not None
+            or ref.external_options is not None
             or family in {"vercel", "ollama", "langchain", "litellm", "openai", "anthropic"}
         ):
-            return ref.package, ref.member, ref.constructor
-        return "", "", None
+            return ref
+        return None
 
     def present(self, options: dict[str, tuple[int, int]], choices: set[str]) -> bool:
         return any(
@@ -646,15 +668,30 @@ class JavascriptScanner:
                 if self.instruction_input(*content):
                     self.result.add("PC006", self.tokens[start].line)
 
-    def check_model(self, index: int, package: str, method: str, constructor: int | None) -> None:
+    def check_model(self, index: int, ref: SDKRef) -> None:
+        package, method, constructor = ref.package, ref.member, ref.constructor
         line = self.tokens[self.model_calls[index]].line
         opening = index + 1
         end = self.pairs[index]
-        local = self.fields(opening)
+        assistant_run = package == "openai" and method in ASSISTANT_RUNS
+        if assistant_run:
+            local = {}
+            for start, _ in self.parts(opening, end):
+                local.update(self.fields(start))
+        else:
+            local = self.fields(opening)
         options = {**self.fields(constructor + 1 if constructor is not None else -1), **local}
         for field in ("config", "httpOptions", "options"):
             if field in local:
                 options.update(self.fields(local[field][0]))
+        if package == "ai":
+            for kind in ("experimental_telemetry", "telemetry"):
+                if kind in options and self.present(self.fields(options[kind][0]), {"isEnabled"}):
+                    self.telemetry_calls.add(index)
+        if TOOL_OPTIONS & options.keys():
+            self.result.breakpoint_stages.add("tools")
+        if "stopWhen" in options or "maxSteps" in options:
+            self.result.breakpoint_stages.add("agent-loop")
         safe_edit = (
             package == "ai"
             and opening in self.pairs
@@ -665,11 +702,18 @@ class JavascriptScanner:
                 for start, _ in self.parts(opening + 1, end - 1)
             )
         )
+        inherited = (ref.external_options or frozenset()) - options.keys()
+
+        def configured(keys: set[str]) -> bool:
+            return self.present(options, keys) or bool(keys & inherited)
+
         for rule_id, keys, text in (
             ("PC001", TIMEOUT, "abortSignal: AbortSignal.timeout(30000)"),
             ("PC002", RETRY, "maxRetries: 2"),
             ("PC003", TOKENS, "maxOutputTokens: 512"),
         ):
+            if assistant_run and rule_id == "PC003" and ".submitToolOutputs" in method:
+                continue
             patch = None
             if safe_edit and not keys & options.keys():
                 insert = opening + 1
@@ -688,12 +732,14 @@ class JavascriptScanner:
                     suffix = ", "
                 patch = (token.start, text + suffix)
             bounded_route = rule_id == "PC001" and self.route_deadline(index)
-            self.result.option(rule_id, line, not (bounded_route or self.present(options, keys)), patch)
+            known = bounded_route or configured(keys)
+            self.result.option(rule_id, line, not (known or ref.opaque_options), patch, verified=known)
         model = next((self.raw(*value) for key, value in options.items() if key in MODEL), "")
         moving = any(
             MOVING.search(token.strip("'\042")) for token in re.findall(r"""['"][^'"]+['"]""", model)
         )
-        if moving or not (self.present(options, FALLBACK) or self.gateway_fallback(options)):
+        fallback = configured(FALLBACK) or self.gateway_fallback(options)
+        if not assistant_run and (moving or not (fallback or ref.opaque_options)):
             self.result.add("PC014", line)
         if method in {
             "streamText",
@@ -701,9 +747,12 @@ class JavascriptScanner:
             "stream",
             "generateContentStream",
             "responses.stream",
+            "beta.threads.runs.stream",
+            "beta.threads.runs.submitToolOutputsStream",
         } or ("stream" in options and self.raw(*options["stream"]) == "true"):
-            if not self.present(options, {"onError"}) and not self.handled(index):
-                self.result.add("PC010", line)
+            self.result.option(
+                "PC010", line, not (self.present(options, {"onError"}) or self.handled(index))
+            )
         for key, (start, finish) in local.items():
             if key in {"messages", "input", "contents"}:
                 self.check_message_roles(start, finish)
@@ -736,6 +785,8 @@ class JavascriptScanner:
             return
         first = self.meaning(*args[0]) if is_json or is_sink else frozenset()
         line = self.tokens[self.member(index)[0]].line
+        if is_json and "model" in first:
+            self.result.considered.add("PC004")
         if is_json and "model" in first and not self.handled(index):
             nested_in_validation = False
             for start in range(max(0, index - 10), index):
@@ -750,6 +801,7 @@ class JavascriptScanner:
             self.result.add("PC007", line)
         if is_tool:
             if any("tool" in self.meaning(start, end) for start, end in args):
+                self.result.breakpoint_stages.add("tools")
                 self.result.add("PC005", line)
 
     def loop_condition(self, opening: int) -> tuple[int, int] | None:
@@ -783,16 +835,22 @@ class JavascriptScanner:
     def finish_scopes(self) -> None:
         for scope, calls in self.scope_calls.items():
             line = self.tokens[self.model_calls[calls[0]]].line
-            if scope not in self.trace_scopes:
-                self.result.add("PC012", line)
+            if scope in self.trace_scopes or all(call in self.telemetry_calls for call in calls):
+                self.result.passed.add("PC012")
+            else:
+                untraced = next(call for call in calls if call not in self.telemetry_calls)
+                self.result.add("PC012", self.tokens[self.model_calls[untraced]].line)
             if scope is not None and HTTP.search(self.header(scope)):
                 code = [
                     token.text
                     for token in self.tokens[scope + 1 : self.braces[scope]]
                     if token.kind == "word"
                 ]
-                if not any(BUDGET.search(word) for word in code + self.header(scope).split()):
-                    self.result.add("PC013", line)
+                self.result.option(
+                    "PC013",
+                    line,
+                    not any(BUDGET.search(word) for word in code + self.header(scope).split()),
+                )
             for call in calls:
                 for block in self.enclosing(call):
                     span = self.loop_condition(block)
@@ -809,7 +867,11 @@ class JavascriptScanner:
                             r"\bif\s*\(([^()]*)\)\s*(?:\{\s*)?(?:break|return)\b", body
                         )
                     )
-                    if not (explicit_bound or guard or self.finite_loop_input(*span, body)):
+                    finite = explicit_bound or guard or self.finite_loop_input(*span, body)
+                    header = self.group_starts[block - 1]
+                    if self.at(header - 1) == "while" or not finite or LOOP_BUDGET.search(condition):
+                        self.result.breakpoint_stages.add("agent-loop")
+                    if not finite:
                         self.result.add("PC009", self.tokens[block].line)
 
     def hint_context(self, index: int) -> bool:
@@ -873,11 +935,14 @@ class JavascriptScanner:
                 bracket = self.group_starts.get(index - 1)
                 if bracket is None or self.at(bracket) != "[" or not self.member(bracket)[1]:
                     continue
-                calls[index] = "", "", "", None
+                calls[index] = "", "", None
                 continue
+            if key.rsplit(".", 1)[-1] in RETRIEVAL_METHODS:
+                self.result.breakpoint_stages.add("retrieval")
             if LOG.search(key):
                 self.trace_scopes.add(self.scope(index))
-            package, method, constructor = self.model_origin(key, index)
+            ref = self.model_origin(key, index)
+            package = ref.package if ref else ""
             if not package and self.cli_origin(key, index):
                 package = "cli"
             if not package and self.model_http_request(key, index):
@@ -886,12 +951,12 @@ class JavascriptScanner:
                 self.model_calls[index] = start
                 self.result.model_lines.append(self.tokens[start].line)
                 self.scope_calls.setdefault(self.scope(index), []).append(index)
-            calls[index] = key, package, method, constructor
-        for index, (key, package, method, constructor) in calls.items():
+            calls[index] = key, package, ref
+        for index, (key, package, ref) in calls.items():
             if package in {"cli", "http"}:
                 self.check_transport(index, package)
-            elif package:
-                self.check_model(index, package, method, constructor)
+            elif ref is not None:
+                self.check_model(index, ref)
             if key:
                 self.check_call(index, key)
             elif any(
@@ -903,5 +968,39 @@ class JavascriptScanner:
         return self.result
 
 
-def analyze_javascript(source: str, *, check_secrets: bool = True) -> Analysis:
-    return JavascriptScanner(source, check_secrets=check_secrets).run()
+def exported_clients(source: str) -> dict[str, SDKRef]:
+    scanner = JavascriptScanner(source, check_secrets=False)
+    scanner.collect()
+    result = {}
+    for index, token in enumerate(scanner.tokens):
+        if token.text != "export" or scanner.group_parent[index] is not None:
+            continue
+        name = scanner.at(index + 2)
+        if scanner.at(index + 1) == "const" and IDENTIFIER.fullmatch(name):
+            bindings = scanner.bindings.get(name, ())
+            if len(bindings) != 1 or bindings[0][0] != index + 3:
+                continue
+            _, start, end = bindings[0]
+            ref = scanner.sdk_expression(start, end, 0)
+        else:
+            continue
+        if not ref or ref.constructor is None or ref.member:
+            continue
+        opening = ref.constructor + 1
+        closing = scanner.pairs[ref.constructor]
+        fields = scanner.fields(opening)
+        opaque = opening != closing and (
+            scanner.pairs.get(opening) != closing - 1
+            or any(
+                scanner.at(part) in {"...", "["} for part, _ in scanner.parts(opening + 1, closing - 1)
+            )
+        )
+        present = frozenset(key for key in fields if scanner.present(fields, {key}))
+        result[name] = replace(ref, constructor=None, external_options=present, opaque_options=opaque)
+    return result
+
+
+def analyze_javascript(
+    source: str, *, check_secrets: bool = True, resolve_client: ResolveClient | None = None
+) -> Analysis:
+    return JavascriptScanner(source, check_secrets=check_secrets, resolve_client=resolve_client).run()

@@ -16,6 +16,10 @@ inputs:
     description: Set false to generate SARIF without uploading to GitHub code scanning
     required: false
     default: "true"
+  badge:
+    description: Write or refresh prodcheck-badge.svg in the checkout
+    required: false
+    default: "false"
   category:
     description: GitHub code scanning category
     required: false
@@ -24,6 +28,9 @@ outputs:
   sarif-file:
     description: Path to the generated SARIF file
     value: ${{ steps.scan.outputs.sarif-file }}
+  badge-file:
+    description: Checkout-relative path to the badge, when enabled
+    value: ${{ steps.scan.outputs.badge-file }}
 runs:
   using: composite
   steps:
@@ -39,6 +46,7 @@ runs:
       env:
         PRODCHECK_SCAN_PATH: ${{ inputs.path }}
         PRODCHECK_FAIL_UNDER: ${{ inputs.fail-under }}
+        PRODCHECK_BADGE: ${{ inputs.badge }}
       run: |
         python "$GITHUB_ACTION_PATH/.github/run_action.py"
     - name: Upload SARIF to GitHub

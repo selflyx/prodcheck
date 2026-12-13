@@ -47,10 +47,10 @@ def test_cli_version():
 
 
 @pytest.mark.parametrize(
-    "threshold,status", [(0, 0), (93, 0), (94, 0), (95, 1), (100, 1), (101, 2), (-1, 2)]
+    "threshold,status", [(0, 0), (92, 0), (93, 0), (94, 1), (100, 1), (101, 2), (-1, 2)]
 )
 def test_threshold_exit(project, threshold, status):
-    assert scan_path(project).report.score == 94
+    assert scan_path(project).report.score == 93
     result = run("scan", project, "--fail-under", threshold)
     assert result.exit_code == status
 
@@ -75,7 +75,8 @@ def test_cli_explain_formats(project, format_):
     assert result.exit_code == 0
     content = destination.read_text(encoding="utf-8")
     if format_ == "html":
-        assert "<h2>Prioritized plan</h2>" in content
+        assert "Prioritized plan" in result.stdout
+        assert "Prioritized plan" not in content
     elif format_ == "json":
         assert json.loads(content)["explanation"].startswith("1. PC001")
     else:
@@ -92,7 +93,7 @@ def test_demo_runs_offline_and_materializes_sample(tmp_path):
     result = cli("demo", "--sample-dir", "sample", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert time.monotonic() - start < 10
-    assert "Grade" in result.stdout and "Deterministic plan" in result.stdout
+    assert "64/100  |  Grade D" in result.stdout and "Deterministic plan" in result.stdout
     assert (tmp_path / "prodcheck-report.html").is_file()
     assert (tmp_path / "sample" / "assistant.py").is_file()
     assert (tmp_path / "sample" / "route.ts").is_file()
@@ -242,6 +243,7 @@ def test_action_helper_paths_and_threshold(project, tmp_path):
     nested.mkdir()
     (project / "app.py").rename(nested / "app.py")
     outputs = tmp_path / "github-output"
+    (project / "prodcheck-badge.svg").write_text("stale badge", encoding="utf-8")
     result = subprocess.run(
         [sys.executable, str(Path(__file__).parents[1] / ".github" / "run_action.py")],
         env={
@@ -250,6 +252,7 @@ def test_action_helper_paths_and_threshold(project, tmp_path):
             "RUNNER_TEMP": str(tmp_path),
             "PRODCHECK_SCAN_PATH": nested.name,
             "PRODCHECK_FAIL_UNDER": "100",
+            "PRODCHECK_BADGE": "true",
             "GITHUB_OUTPUT": str(outputs),
         },
         capture_output=True,
@@ -259,6 +262,8 @@ def test_action_helper_paths_and_threshold(project, tmp_path):
     assert result.returncode == 0, result.stderr
     values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
     assert values["exit-code"] == "1"
+    assert values["badge-file"] == "prodcheck-badge.svg"
+    assert "prodcheck | " in (project / values["badge-file"]).read_text(encoding="utf-8")
     payload = json.loads(Path(values["sarif-file"]).read_text(encoding="utf-8"))
     found = payload["runs"][0]["results"][0]
     assert found["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "sub%20folder/app.py"
@@ -377,7 +382,10 @@ def test_no_calls_output_never_grades_or_enforces_threshold(tmp_path, format_, h
     message = wrapper if has_ai_dependency else ordinary
     assert message in content
     assert (ordinary if has_ai_dependency else wrapper) not in content
-    assert "OpenAI" in content and "claude -p" in content and "codex exec" in content
+    if format_ != "html":
+        assert "OpenAI" in content and "claude -p" in content and "codex exec" in content
+    else:
+        assert "Detection patterns" not in content
     packages = ["@librechat/agents"] if has_ai_dependency else []
     if format_ == "json":
         data = json.loads(content)

@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from prodcheck.models import safe_text
+from prodcheck.share import BADGE_NAME
 
 
 def main() -> None:
@@ -21,6 +22,7 @@ def main() -> None:
     prefix = root.relative_to(checkout).as_posix()
     scratch = Path(tempfile.mkdtemp(prefix="prodcheck-", dir=os.environ["RUNNER_TEMP"]))
     output = scratch / "prodcheck.sarif"
+    badge = os.environ.get("PRODCHECK_BADGE") == "true"
     run = subprocess.run(
         [
             sys.executable,
@@ -33,9 +35,11 @@ def main() -> None:
             os.environ["PRODCHECK_FAIL_UNDER"],
             "--output",
             str(output),
+            *(["--badge"] if badge else []),
             "--",
             str(target),
         ],
+        cwd=checkout,
         check=False,
     )
     if output.is_file():
@@ -50,6 +54,8 @@ def main() -> None:
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
             handle.write(f"sarif-file={output.as_posix()}\n")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+        if badge and run.returncode in {0, 1} and (checkout / BADGE_NAME).is_file():
+            handle.write(f"badge-file={BADGE_NAME}\n")
         handle.write(f"exit-code={run.returncode}\n")
 
 

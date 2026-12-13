@@ -3,11 +3,15 @@
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from datetime import UTC, datetime
 from math import log2
 
 from pydantic import BaseModel, Field
 
 from .rules import CATEGORIES, RULES, WEIGHTS
+
+CATEGORY_CAPS = {"high": 49, "medium": 89}
+HIGH_OVERALL_CAP = 69
 
 SECRET = re.compile(
     r"(?<![A-Za-z0-9_-])(?:sk-(?:ant-api\d+-|proj-|svcacct-)?[A-Za-z0-9_-]{16,}"
@@ -80,8 +84,15 @@ class Finding(BaseModel, frozen=True):
     fix: str
 
 
+class FindingPreview(BaseModel):
+    source_line: str = ""
+    before: list[str] = Field(default_factory=list)
+    after: list[str] = Field(default_factory=list)
+    patch_lines: int = 0
+
+
 class Report(BaseModel):
-    score: float | None
+    score: int | None
     grade: str | None
     categories: dict[str, int]
     findings: list[Finding]
@@ -89,6 +100,13 @@ class Report(BaseModel):
     model_calls: int
     warnings: list[str]
     ai_dependencies: list[str] = Field(default_factory=list)
+    passed_checks: list[str] = Field(default_factory=list, exclude=True)
+    not_applicable_checks: list[str] = Field(default_factory=list, exclude=True)
+    project_name: str = Field(default="Local scan", exclude=True)
+    scanned_at: datetime = Field(default_factory=lambda: datetime.now(UTC), exclude=True)
+
+    breakpoint_stages: set[str] = Field(default_factory=set, exclude=True)
+    previews: dict[str, FindingPreview] = Field(default_factory=dict, exclude=True)
 
     @property
     def coverage_message(self) -> str:
@@ -105,7 +123,7 @@ class Report(BaseModel):
         return Counter(finding.severity for finding in self.findings)
 
 
-def grade(score: float) -> str:
+def grade(score: int) -> str:
     return next(
         letter
         for minimum, letter in ((90, "A"), (80, "B"), (70, "C"), (60, "D"), (0, "F"))
@@ -124,10 +142,22 @@ def score_report(
     if not model_calls:
         findings = [finding for finding in findings if finding.rule_id == "PC008"]
     penalties: dict[str, int] = defaultdict(int)
+    caps: dict[str, int] = defaultdict(lambda: 100)
     for finding in findings:
         penalties[finding.category] += WEIGHTS[finding.severity]
-    categories = {name: max(0, 100 - penalties[name]) for name in CATEGORIES} if model_calls else {}
-    score = sum(categories.values()) / len(categories) if categories else None
+        caps[finding.category] = min(caps[finding.category], CATEGORY_CAPS.get(finding.severity, 100))
+    categories = (
+        {name: max(0, min(100 - penalties[name], caps[name])) for name in CATEGORIES}
+        if model_calls
+        else {}
+    )
+    score = None
+    if categories:
+        count = len(categories)
+        # Integer division with a half-step makes .5 round up.
+        score = (sum(categories.values()) + count // 2) // count
+        if any(finding.severity == "high" for finding in findings):
+            score = min(score, HIGH_OVERALL_CAP)
     return Report(
         score=score,
         grade=grade(score) if score is not None else None,

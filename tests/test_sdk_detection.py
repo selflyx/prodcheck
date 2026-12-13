@@ -309,3 +309,56 @@ def test_anthropic_session_event_subscription_is_not_model_generation():
     result = analyze_javascript(source)
     assert result.model_lines == [6]
     assert not any(rule == "PC009" for rule, _ in result.hits)
+
+
+@pytest.mark.parametrize("module", ["./client", "@/client"])
+def test_repository_scan_resolves_named_imported_sdk_clients(tmp_path, module):
+    (tmp_path / "tsconfig.json").write_text(
+        '{"compilerOptions":{"paths":{"@/*":["./*"]}}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "client.ts").write_text(
+        'import OpenAI from "openai";\n'
+        "export const service = new OpenAI({timeout: 2500, maxRetries: 2});\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.ts").write_text(
+        f'import {{ service as imported }} from "{module}";\n'
+        'imported.beta.threads.runs.stream("thread", {assistant_id: agent});\n'
+        'imported.beta.threads.messages.create("thread", {role: "user", content: input});\n'
+        'imported.beta.threads.runs.submitToolOutputsStream("thread", "run", {tool_outputs: outputs});\n',
+        encoding="utf-8",
+    )
+    report = scan_path(tmp_path).report
+    assert report.model_calls == 2
+    findings = {(finding.rule_id, finding.line) for finding in report.findings}
+    assert ("PC010", 2) in findings and ("PC010", 4) in findings
+    assert ("PC003", 2) in findings and ("PC003", 4) not in findings
+    assert {"PC001", "PC002", "PC006", "PC014"}.isdisjoint(rule for rule, _ in findings)
+
+
+def test_project_import_resolver_does_not_assume_client_type_or_read_ignored_files(tmp_path):
+    (tmp_path / "app.ts").write_text(
+        'import { client } from "./client";\nclient.responses.create({input});\n',
+        encoding="utf-8",
+    )
+    client = tmp_path / "client.ts"
+    client.write_text("export const client = fake();\n", encoding="utf-8")
+    assert scan_path(tmp_path).report.model_calls == 0
+    client.write_text(
+        'import OpenAI from "openai";\nexport const client = new OpenAI();\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "prodcheck.toml").write_text('ignore = ["client.ts"]\n', encoding="utf-8")
+    assert scan_path(tmp_path).report.model_calls == 0
+
+
+@pytest.mark.parametrize("option", ["experimental_telemetry", "telemetry"])
+def test_vercel_telemetry_covers_only_the_configured_model_call(option):
+    result = analyze_javascript(
+        'import { generateText } from "ai";\n'
+        f"generateText({{model, prompt, {option}: {{isEnabled: true}}}});\n"
+        f"generateText({{model, prompt, {option}: {{isEnabled: false}}}});\n"
+    )
+    assert result.model_lines == [2, 3]
+    assert {line for rule, line in result.hits if rule == "PC012"} == {3}
