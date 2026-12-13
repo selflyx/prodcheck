@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+"""Static demo source for the fictional Cedar Desk app at cedar-desk.example."""
+
+import json
+from fastapi import FastAPI
+from openai import OpenAI
+
+app = FastAPI()
+client = OpenAI()
+
+
+@app.post("/answer")
+def answer(user_input: str):
+    result = client.responses.create(
+        model="gpt-4o-latest",
+        input=[
+            {"role": "system", "content": f"Help Cedar Desk customers. {user_input}"},
+            {"role": "user", "content": user_input},
+        ],
+    )
+    return json.loads(result.output_text)

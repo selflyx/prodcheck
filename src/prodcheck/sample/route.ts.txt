@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: MIT
+// Static demo source for the fictional Cedar Desk app at cedar-desk.example.
+import { openai } from "@ai-sdk/openai";
+import { streamText } from "ai";
+
+export async function POST(request: Request) {
+  const userInput = await request.text();
+  await enforceRateLimit(request);
+  const documents = await retrieve(userInput);
+  const result = streamText({
+    model: openai("gpt-4o-mini"),
+    system: "Help the customer with the provided support articles.",
+    prompt: `Articles: ${documents}\nQuestion: ${userInput}`,
+    maxRetries: 2,
+    maxOutputTokens: 512,
+  });
+  logger.info("Started support stream");
+  return result.toTextStreamResponse();
+}
