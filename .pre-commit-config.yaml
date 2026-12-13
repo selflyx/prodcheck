@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: prodcheck
+        name: ProdCheck
+        entry: prodcheck scan --fail-under 70
+        language: system
+        pass_filenames: false
+        types_or: [python, javascript, ts, tsx]

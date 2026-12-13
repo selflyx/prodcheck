@@ -1,0 +1,55 @@
+name: ProdCheck
+description: Scan AI application code for production readiness and upload SARIF results
+branding:
+  icon: check-circle
+  color: green
+inputs:
+  path:
+    description: Checkout-relative directory or source file to scan
+    required: false
+    default: "."
+  fail-under:
+    description: Minimum score from 0 to 100
+    required: false
+    default: "0"
+  upload-sarif:
+    description: Set false to generate SARIF without uploading to GitHub code scanning
+    required: false
+    default: "true"
+  category:
+    description: GitHub code scanning category
+    required: false
+    default: prodcheck
+outputs:
+  sarif-file:
+    description: Path to the generated SARIF file
+    value: ${{ steps.scan.outputs.sarif-file }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - name: Install ProdCheck
+      shell: bash
+      run: python -m pip install "$GITHUB_ACTION_PATH"
+    - name: Scan checkout
+      id: scan
+      shell: bash
+      env:
+        PRODCHECK_SCAN_PATH: ${{ inputs.path }}
+        PRODCHECK_FAIL_UNDER: ${{ inputs.fail-under }}
+      run: |
+        python "$GITHUB_ACTION_PATH/.github/run_action.py"
+    - name: Upload SARIF to GitHub
+      if: steps.scan.outputs.sarif-file != '' && inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}
+        category: ${{ inputs.category }}
+    - name: Enforce scan exit status
+      if: always() && steps.scan.outputs.exit-code != ''
+      shell: bash
+      env:
+        PRODCHECK_EXIT: ${{ steps.scan.outputs.exit-code }}
+      run: exit "$PRODCHECK_EXIT"

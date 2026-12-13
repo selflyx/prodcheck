@@ -1,0 +1,7 @@
+- id: prodcheck
+  name: ProdCheck
+  description: Scan the project for common production AI risks
+  entry: prodcheck scan --fail-under 70
+  language: python
+  pass_filenames: false
+  types_or: [python, javascript, ts, tsx]
