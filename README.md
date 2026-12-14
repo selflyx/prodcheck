@@ -18,10 +18,10 @@
 
 ## 60-second quick start
 
-From this checkout, with Python 3.11 or newer:
+With Python 3.11 or newer:
 
 ```sh
-python -m pip install .
+pip install prodcheck
 prodcheck . --format html
 ```
 
