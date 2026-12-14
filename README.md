@@ -116,4 +116,4 @@ Tests, fixtures, examples, and docs are excluded by default. Use `--include-test
 
 See [NOTICE](https://github.com/selflyx/prodcheck/blob/main/NOTICE) for upstream attribution, licenses, and standards.
 
-Built and maintained by [Selflyx](https://selflyx.com). We build and run production AI for technical teams.
+Built and maintained by [Selflyx](https://selflyx.com). We build, deploy and maintain AI systems in production.
