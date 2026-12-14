@@ -2,11 +2,11 @@
 
 **Is your AI app ready for production? One command gives it a report card.**
 
-![prodcheck scans an AI app: five score gauges, where it breaks, and the first fixes](docs/demo.gif)
+![prodcheck scans an AI app: five score gauges, where it breaks, and the first fixes](https://raw.githubusercontent.com/selflyx/prodcheck/main/docs/demo.gif)
 
-![ProdCheck demo showing five score gauges, the breakpoint map, and the first three fixes](docs/screenshot.png)
+![ProdCheck demo showing five score gauges, the breakpoint map, and the first three fixes](https://raw.githubusercontent.com/selflyx/prodcheck/main/docs/screenshot.png)
 
-[Dark desktop](docs/screenshot-dark.png) · [Light phone](docs/screenshot-phone.png) · [Dark phone](docs/screenshot-phone-dark.png)
+[Dark desktop](https://raw.githubusercontent.com/selflyx/prodcheck/main/docs/screenshot-dark.png) · [Light phone](https://raw.githubusercontent.com/selflyx/prodcheck/main/docs/screenshot-phone.png) · [Dark phone](https://raw.githubusercontent.com/selflyx/prodcheck/main/docs/screenshot-phone-dark.png)
 
 ## What you get
 
@@ -64,7 +64,7 @@ The action refreshes the badge in the checkout. Commit the updated SVG if you wa
 
 ## Use it inside Claude Code / Codex
 
-Run `prodcheck mcp --root /path/to/your/app` as a read-only stdio server and install the included [skill](skill/SKILL.md) in your agent's skills directory. Then ask **“check my AI app for production issues.”**
+Run `prodcheck mcp --root /path/to/your/app` as a read-only stdio server and install the included [skill](https://github.com/selflyx/prodcheck/blob/main/skill/SKILL.md) in your agent's skills directory. Then ask **“check my AI app for production issues.”**
 
 ```sh
 prodcheck . --explain --provider claude
@@ -114,6 +114,6 @@ Tests, fixtures, examples, and docs are excluded by default. Use `--include-test
 
 ## Credits
 
-See [NOTICE](NOTICE) for upstream attribution, licenses, and standards.
+See [NOTICE](https://github.com/selflyx/prodcheck/blob/main/NOTICE) for upstream attribution, licenses, and standards.
 
 Built and maintained by [Selflyx](https://selflyx.com). We build and run production AI for technical teams.
